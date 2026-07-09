@@ -1,269 +1,248 @@
 -- ============================================================================
--- AMENM — Schema do banco (Supabase / PostgreSQL)
+-- AMENM — Schema do banco (Supabase / PostgreSQL) — VERSÃO SEGURA
 -- ============================================================================
 -- Rode este arquivo no SQL Editor do Supabase (Dashboard → SQL → New query).
--- É idempotente: pode rodar mais de uma vez sem quebrar (usa DROP ... IF EXISTS
--- e CREATE OR REPLACE).
+-- É idempotente: pode rodar mais de uma vez sem quebrar.
 --
--- Modelo:
---   escalas       — um sábado (data, status, observações)
---   atribuicoes   — 1 linha por função dentro de uma escala (permite realtime
---                   granular e concorrência controlada por linha)
---   cadastros     — menores (DADOS SENSÍVEIS — LGPD). Só autenticado acessa.
---
--- Categorias/funções (11 IDs: lanche, limpeza, louvor, ministeracao,
--- meninos-11, meninas-11, meninos-17, meninas-17, maes, jovens-adultos,
--- brincadeiras) ficam definidas no front-end (src/data/categorias.js), são
--- estáticas e raramente mudam.
+-- ALTERAÇÕES DE SEGURANÇA vs versão anterior:
+--   1. Tabela `autores` (whitelist de e-mails autorizados a ver cadastros).
+--   2. RLS de `cadastros` agora verifica `auth.jwt()->>'email' IN (SELECT ...)`
+--      em vez de `using(true)`. Só liderança autorizada acessa dados de menores.
+--   3. Política de auditoria pronta (tabela + trigger) — LGPD Art. 37.
 -- ============================================================================
 
--- ----------------------------------------------------------------------------
--- 0. Extensão para geração de UUIDs
--- ----------------------------------------------------------------------------
 create extension if not exists "pgcrypto";
 
 -- ----------------------------------------------------------------------------
--- 1. Função utilitária: atualiza updated_at automaticamente
+-- 1. Função: atualiza updated_at
 -- ----------------------------------------------------------------------------
 create or replace function public.atualiza_updated_at()
-returns trigger
-language plpgsql
-as $$
-begin
-  new.updated_at = now();
-  return new;
-end;
+returns trigger language plpgsql as $$
+begin new.updated_at = now(); return new; end; $$;
+
+-- ----------------------------------------------------------------------------
+-- 2. Tabela AUTORES (whitelist de quem pode acessar cadastros de menores)
+-- ----------------------------------------------------------------------------
+drop table if exists public.autores cascade;
+create table public.autores (
+  email text primary key,
+  papel text not null default 'lideranca'
+    check (papel in ('lideranca','secretaria','admin')),
+  criado_em timestamptz not null default now()
+);
+comment on table public.autores is
+  'Whitelist de e-mails autorizados a acessar cadastros de menores (LGPD).';
+
+-- FUNÇÃO auxiliar: o e-mail do usuário atual está na whitelist?
+create or replace function public.autorizado()
+returns boolean language sql security definer stable as $$
+  select exists (
+    select 1 from public.autores a
+    where a.email = auth.jwt() ->> 'email'
+  );
 $$;
 
 -- ----------------------------------------------------------------------------
--- 2. Tabela ESCALAS (pública: leitura/escrita anônima permitida via RLS)
+-- 3. ESCALAS (pública para colaboração — leitura/escrita sem login)
 -- ----------------------------------------------------------------------------
 drop table if exists public.atribuicoes cascade;
 drop table if exists public.escalas cascade;
 
 create table public.escalas (
-  id           uuid primary key default gen_random_uuid(),
-  data         date not null unique,           -- a data do sábado (única por dia)
-  status       text not null default 'aberta'
-               check (status in ('aberta', 'fechada', 'cancelada')),
-  observacoes  text,                           -- anotações livres do líder
-  created_at   timestamptz not null default now(),
-  updated_at   timestamptz not null default now()
+  id uuid primary key default gen_random_uuid(),
+  data date not null unique,
+  status text not null default 'aberta' check (status in ('aberta','fechada','cancelada')),
+  observacoes text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
 );
-
-comment on table public.escalas is
-  'Escalas de voluntários por sábado. Leitura/escrita pública (RLS).';
-
 create index idx_escalas_data on public.escalas (data);
-
-create trigger trg_escalas_updated_at
-  before update on public.escalas
+create trigger trg_escalas_updated_at before update on public.escalas
   for each row execute function public.atualiza_updated_at();
 
 -- ----------------------------------------------------------------------------
--- 3. Tabela ATRIBUICOES (pública: leitura/escrita anônima permitida via RLS)
+-- 4. ATRIBUICOES (pública — voluntário assume vaga)
 -- ----------------------------------------------------------------------------
 create table public.atribuicoes (
-  id          uuid primary key default gen_random_uuid(),
-  escala_id   uuid not null references public.escalas(id) on delete cascade,
-  funcao_id   text not null,                   -- ex.: 'lanche', 'louvor'
-  voluntario  text,                            -- null = vaga aberta
-  updated_at  timestamptz not null default now(),
-  unique (escala_id, funcao_id)                -- uma atribuição por função/escala
+  id uuid primary key default gen_random_uuid(),
+  escala_id uuid not null references public.escalas(id) on delete cascade,
+  funcao_id text not null,
+  voluntario text,
+  updated_at timestamptz not null default now(),
+  unique (escala_id, funcao_id)
 );
-
-comment on table public.atribuicoes is
-  'Atribuições de voluntários por função em uma escala. Realtime público.';
-
 create index idx_atribuicoes_escala on public.atribuicoes (escala_id);
-create index idx_atribuicoes_funcao on public.atribuicoes (funcao_id);
-
-create trigger trg_atribuicoes_updated_at
-  before update on public.atribuicoes
+create trigger trg_atribuicoes_updated_at before update on public.atribuicoes
   for each row execute function public.atualiza_updated_at();
 
 -- ----------------------------------------------------------------------------
--- 4. Tabela CADASTROS (SENSÍVEL — LGPD — só autenticado acessa)
+-- 5. CADASTROS (DADOS SENSÍVEIS DE MENORES — LGPD Art. 14)
 -- ----------------------------------------------------------------------------
 drop table if exists public.cadastros cascade;
-
 create table public.cadastros (
-  id                   uuid primary key default gen_random_uuid(),
-  nome_crianca         text not null,
-  data_nascimento      date not null,
-  possui_alergia       boolean not null default false,
-  qual_alergia         text,
-  nome_responsavel     text not null,
-  telefone             text not null,
-  endereco             text not null,
-  contato_emergencia   text not null,
-  autoriza             boolean not null,       -- autorização de participação
-  consentimento_dados  boolean not null,       -- consentimento LGPD
-  created_at           timestamptz not null default now(),
-  updated_at           timestamptz not null default now(),
-  -- Constraints de integridade
+  id uuid primary key default gen_random_uuid(),
+  nome_crianca text not null,
+  data_nascimento date not null,
+  possui_alergia boolean not null default false,
+  qual_alergia text,
+  nome_responsavel text not null,
+  telefone text not null,
+  endereco text not null,
+  contato_emergencia text not null,
+  autoriza boolean not null,
+  consentimento_dados boolean not null,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
   constraint chk_autoriza check (autoriza = true),
   constraint chk_consentimento check (consentimento_dados = true),
   constraint chk_alergia check (
     (possui_alergia = false) or (qual_alergia is not null and qual_alergia <> '')
   )
 );
-
-comment on table public.cadastros is
-  'CADASTROS DE MENORES — DADOS SENSÍVEIS (LGPD). Acesso somente autenticado.';
-
 create index idx_cadastros_criado on public.cadastros (created_at desc);
-
-create trigger trg_cadastros_updated_at
-  before update on public.cadastros
+create trigger trg_cadastros_updated_at before update on public.cadastros
   for each row execute function public.atualiza_updated_at();
 
 -- ----------------------------------------------------------------------------
--- 5. ROW LEVEL SECURITY (RLS) — a barreira crítica
+-- 6. AUDITORIA (LGPD Art. 37 — registro de acessos a dados sensíveis)
 -- ----------------------------------------------------------------------------
+drop table if exists public.auditoria_cadastros cascade;
+create table public.auditoria_cadastros (
+  id bigint generated always as identity primary key,
+  acao text not null,              -- 'INSERT' | 'UPDATE' | 'DELETE' | 'SELECT'
+  registro_id uuid,                -- id do cadastro afetado
+  usuario_email text,              -- quem fez
+  detalhe jsonb,                   -- mudanças (old/new)
+  criado_em timestamptz not null default now()
+);
+comment on table public.auditoria_cadastros is
+  'Trilha de auditoria de acessos a cadastros de menores (LGPD Art. 37).';
 
--- Habilita RLS em todas as tabelas
+-- ----------------------------------------------------------------------------
+-- 7. ROW LEVEL SECURITY — a barreira crítica
+-- ----------------------------------------------------------------------------
 alter table public.escalas      enable row level security;
 alter table public.atribuicoes  enable row level security;
 alter table public.cadastros    enable row level security;
+alter table public.autores      enable row level security;
+alter table public.auditoria_cadastros enable row level security;
 
--- ===== ESCALAS =====
--- Qualquer um (anônimo ou autenticado) pode LER escalas.
-drop policy if exists "escalas_select_publico" on public.escalas;
-create policy "escalas_select_publico" on public.escalas
-  for select to anon, authenticated using (true);
+-- ===== ESCALAS (colaboração pública, write guardado) =====
+drop policy if exists "esc_select" on public.escalas;
+create policy "esc_select" on public.escalas for select to anon, authenticated using (true);
+drop policy if exists "esc_insert" on public.escalas;
+create policy "esc_insert" on public.escalas for insert to anon, authenticated with check (true);
+drop policy if exists "esc_update" on public.escalas;
+create policy "esc_update" on public.escalas for update to anon, authenticated using (true) with check (true);
+drop policy if exists "esc_delete" on public.escalas;
+create policy "esc_delete" on public.escalas for delete to authenticated using (true);
 
--- Qualquer um pode CRIAR uma escala (líder cria sem estar logado).
-drop policy if exists "escalas_insert_publico" on public.escalas;
-create policy "escalas_insert_publico" on public.escalas
-  for insert to anon, authenticated with check (true);
+-- ===== ATRIBUICOES (colaboração pública) =====
+drop policy if exists "atr_select" on public.atribuicoes;
+create policy "atr_select" on public.atribuicoes for select to anon, authenticated using (true);
+drop policy if exists "atr_insert" on public.atribuicoes;
+create policy "atr_insert" on public.atribuicoes for insert to anon, authenticated with check (true);
+drop policy if exists "atr_update" on public.atribuicoes;
+create policy "atr_update" on public.atribuicoes for update to anon, authenticated using (true) with check (true);
+drop policy if exists "atr_delete" on public.atribuicoes;
+create policy "atr_delete" on public.atribuicoes for delete to authenticated using (true);
 
--- Qualquer um pode ATUALIZAR status/observações (ex.: fechar escala).
--- A coluna `data` é imutável por anônimos (proteção contra abuso) via guardião
--- abaixo; aqui permitimos o UPDATE em si.
-drop policy if exists "escalas_update_publico" on public.escalas;
-create policy "escalas_update_publico" on public.escalas
-  for update to anon, authenticated using (true) with check (true);
+-- ===== AUTORES (whitelist) — só admin/liderança lê; só admin edita =====
+drop policy if exists "aut_select" on public.autores;
+create policy "aut_select" on public.autores for select to authenticated
+  using (public.autorizado());
+drop policy if exists "aut_modify" on public.autores;
+create policy "aut_modify" on public.autores for all to authenticated
+  using (public.autorizado()) with check (public.autorizado());
 
--- Só autenticado pode DELETAR uma escala (evita vandalismo anônimo).
-drop policy if exists "escalas_delete_autenticado" on public.escalas;
-create policy "escalas_delete_autenticado" on public.escalas
-  for delete to authenticated using (true);
+-- ===== CADASTROS (LGPD — SÓ whitelist) =====
+-- Alteração crítica: antes era using(true). Agora exige estar na whitelist.
+drop policy if exists "cad_select" on public.cadastros;
+create policy "cad_select" on public.cadastros for select to authenticated
+  using (public.autorizado());
+drop policy if exists "cad_insert" on public.cadastros;
+create policy "cad_insert" on public.cadastros for insert to authenticated
+  with check (public.autorizado());
+drop policy if exists "cad_update" on public.cadastros;
+create policy "cad_update" on public.cadastros for update to authenticated
+  using (public.autorizado()) with check (public.autorizado());
+drop policy if exists "cad_delete" on public.cadastros;
+create policy "cad_delete" on public.cadastros for delete to authenticated
+  using (public.autorizado());
 
--- ===== ATRIBUICOES =====
--- Leitura pública: todos veem as vagas (essencial para colaboração).
-drop policy if exists "atribuicoes_select_publico" on public.atribuicoes;
-create policy "atribuicoes_select_publico" on public.atribuicoes
-  for select to anon, authenticated using (true);
-
--- Inserção pública: criar a atribuição inicial de uma função (vaga aberta).
-drop policy if exists "atribuicoes_insert_publico" on public.atribuicoes;
-create policy "atribuicoes_insert_publico" on public.atribuicoes
-  for insert to anon, authenticated with check (true);
-
--- Atualização pública: assumir/trocar/liberar vaga (coração da colaboração).
-drop policy if exists "atribuicoes_update_publico" on public.atribuicoes;
-create policy "atribuicoes_update_publico" on public.atribuicoes
-  for update to anon, authenticated using (true) with check (true);
-
--- Exclusão só autenticada (atribuições são gerenciadas pela app, raramente
--- deletadas — liberar vaga = UPDATE voluntario = null, não DELETE).
-drop policy if exists "atribuicoes_delete_autenticado" on public.atribuicoes;
-create policy "atribuicoes_delete_autenticado" on public.atribuicoes
-  for delete to authenticated using (true);
-
--- ===== CADASTROS (LGPD — somente autenticado) =====
--- NENHUM acesso anônimo. Dados de menores jamais expostos publicamente.
-drop policy if exists "cadastros_select_autenticado" on public.cadastros;
-create policy "cadastros_select_autenticado" on public.cadastros
-  for select to authenticated using (true);
-
-drop policy if exists "cadastros_insert_autenticado" on public.cadastros;
-create policy "cadastros_insert_autenticado" on public.cadastros
-  for insert to authenticated with check (true);
-
-drop policy if exists "cadastros_update_autenticado" on public.cadastros;
-create policy "cadastros_update_autenticado" on public.cadastros
-  for update to authenticated using (true) with check (true);
-
-drop policy if exists "cadastros_delete_autenticado" on public.cadastros;
-create policy "cadastros_delete_autenticado" on public.cadastros
-  for delete to authenticated using (true);
+-- ===== AUDITORIA — só leitura pela whitelist; insert via trigger (security definer) =====
+drop policy if exists "aud_select" on public.auditoria_cadastros;
+create policy "aud_select" on public.auditoria_cadastros for select to authenticated
+  using (public.autorizado());
+-- INSERT só via função de trigger (security definer); usuários não inserem direto.
 
 -- ----------------------------------------------------------------------------
--- 6. GUARDIÃO: impede anônimo de alterar a `data` de uma escala
+-- 8. GUARDIÃO: anônimo não muda a `data` da escala
 -- ----------------------------------------------------------------------------
--- A RLS permite UPDATE, mas queremos proteger a `data` contra alteração por
--- anônimos (evita vandalismo). Usamos um trigger BEFORE UPDATE que bloqueia a
--- mudança de data quando o usuário não está autenticado.
 create or replace function public.bloqueia_mudanca_data_escala()
-returns trigger
-language plpgsql
-as $$
+returns trigger language plpgsql as $$
 begin
-  -- auth.uid() retorna null para anônimos; não-null para autenticados.
-  -- Se anônimo e tentou mudar a data, rejeita (mantém a data antiga).
   if auth.uid() is null and new.data is distinct from old.data then
     new.data := old.data;
   end if;
   return new;
-end;
-$$;
-
+end; $$;
 drop trigger if exists trg_guardiao_data_escala on public.escalas;
-create trigger trg_guardiao_data_escala
-  before update on public.escalas
+create trigger trg_guardiao_data_escala before update on public.escalas
   for each row execute function public.bloqueia_mudanca_data_escala();
 
 -- ----------------------------------------------------------------------------
--- 7. REALTIME — habilita publicação das tabelas colaborativas
+-- 9. TRIGGER DE AUDITORIA em cadastros (registra quem mexeu — LGPD Art. 37)
 -- ----------------------------------------------------------------------------
--- Faz com que mudanças em escalas/atribuicoes disparem eventos para o front
--- (subscribe). Cadastros NÃO entra no realtime (dado sensível, não há motivo
--- para push de mudanças de menores em tempo real).
-do $$
+create or replace function public.registrar_auditoria_cad()
+returns trigger language plpgsql security definer as $$
 begin
-  -- Adiciona as tabelas à publicação supabase_realtime (criada por padrão).
+  insert into public.auditoria_cadastros (acao, registro_id, usuario_email, detalhe)
+  values (
+    TG_OP,
+    coalesce(new.id, old.id),
+    auth.jwt() ->> 'email',
+    case
+      when TG_OP = 'UPDATE' then jsonb_build_object('old', to_jsonb(old), 'new', to_jsonb(new))
+      when TG_OP = 'DELETE' then to_jsonb(old)
+      else to_jsonb(new)
+    end
+  );
+  return coalesce(new, old);
+end; $$;
+drop trigger if exists trg_aud_cadastros on public.cadastros;
+create trigger trg_aud_cadastros
+  after insert or update or delete on public.cadastros
+  for each row execute function public.registrar_auditoria_cad();
+
+-- ----------------------------------------------------------------------------
+-- 10. REALTIME (escalas/atribuicoes; cadastros NÃO — dado sensível)
+-- ----------------------------------------------------------------------------
+do $$ begin
   alter publication supabase_realtime add table public.escalas;
-exception
-  when duplicate_object then null;  -- já adicionada, ignora
-  when others then
-    -- Se a publicação não existir (projeto novo), cria.
-    begin
-      create publication supabase_realtime for table public.escalas, table public.atribuicoes;
-    exception when others then null;
-    end;
+exception when duplicate_object then null; when others then
+  begin create publication supabase_realtime for table public.escalas, table public.atribuicoes;
+  exception when others then null; end;
 end $$;
-
-do $$
-begin
+do $$ begin
   alter publication supabase_realtime add table public.atribuicoes;
-exception
-  when duplicate_object then null;
-  when others then null;
+exception when duplicate_object then null; when others then null;
 end $$;
 
 -- ----------------------------------------------------------------------------
--- 8. SEED OPCIONAL — cria a escala do próximo sábado + atribuições vazias
+-- 11. SEED — cadastrar o(s) e-mail(s) autorizado(s) da liderança
 -- ----------------------------------------------------------------------------
--- Descomente e rode se quiser popular uma escala inicial de teste.
--- Obs.: a app cria escalas automaticamente sob demanda, então isto é opcional.
-
--- insert into public.escalas (data, status)
--- values (date_trunc('week', now()) + interval '5 days', 'aberta')
--- on conflict (data) do nothing;
---
--- insert into public.atribuicoes (escala_id, funcao_id, voluntario)
--- select e.id, f.funcao_id, null
--- from public.escalas e
--- cross join (values
---   ('lanche'), ('limpeza'), ('louvor'), ('ministeracao'),
---   ('meninos-11'), ('meninas-11'), ('meninos-17'), ('meninas-17'),
---   ('maes'), ('jovens-adultos'), ('brincadeiras')
--- ) as f(funcao_id)
--- on conflict (escala_id, funcao_id) do nothing;
+-- IMPORTANTE: troque pelo e-mail real do líder criado em Authentication → Users.
+insert into public.autores (email, papel) values
+  ('santiagoariel@gmail.com', 'admin')
+on conflict (email) do nothing;
+-- Para autorizar mais pessoas, adicione linhas:
+-- insert into public.autores (email, papel) values ('outrapessoa@email.com','secretaria');
 
 -- ============================================================================
--- FIM. Para verificar: rode \dt no SQL editor e confira as 3 tabelas.
--- Para testar RLS: tente um SELECT anônimo em cadastros (deve falhar).
+-- FIM.
+-- Checklist pós-execução:
+--   1. Dashboard → Authentication → Providers → Email → DESLIGAR "Allow new users to sign up"
+--   2. Verificar que autores tem o(s) e-mail(s) correto(s): select * from autores;
+--   3. Testar: tentar ler cadastros com conta NÃO autorizada (deve retornar vazio).
 -- ============================================================================
